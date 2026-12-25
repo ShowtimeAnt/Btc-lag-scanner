@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC Lead-Lag Scanner</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--panel:#151d31;--muted:#9aa8c2;--line:#293550;--green:#39d98a;--red:#ff657a;--yellow:#ffd166}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#edf2ff;font:15px system-ui,-apple-system,sans-serif}
+main{max-width:850px;margin:auto;padding:16px}h1{font-size:24px;margin:8px 0}h2{font-size:17px;margin:0 0 12px}
+p,.muted{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>*{flex:1}
+button,input{font:inherit;border-radius:9px;border:1px solid var(--line);padding:10px;background:#0e1729;color:#fff}
+button{background:#263957;cursor:pointer;font-weight:650}button.primary{background:#176b4b}button:disabled{opacity:.5}
+.stat{font-size:25px;font-weight:750}.green{color:var(--green)}.red{color:var(--red)}.yellow{color:var(--yellow)}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:10px 5px;border-bottom:1px solid var(--line);font-size:14px}
+th{color:var(--muted);font-weight:600}.pill{border:1px solid var(--line);border-radius:99px;padding:4px 8px;font-size:12px}
+.small{font-size:12px}.log{max-height:160px;overflow:auto;font:12px ui-monospace,monospace;color:#bdc9df}
+label{display:block;color:var(--muted);font-size:12px;margin-bottom:5px}input{width:100%}
+a{color:#9cc8ff} .note{font-size:13px;line-height:1.45}
+</style>
+</head>
+<body><main>
+<h1>BTC Lead-Lag Scanner</h1>
+<p class="muted">Experimental monitor · Binance spot prices + Polymarket public market data · alerts only</p>
+<div class="panel">
+ <div class="row">
+  <div><div class="small muted">DATA CONNECTION</div><div id="connection" class="stat yellow">Stopped</div></div>
+  <div><div class="small muted">BTC 10-second move</div><div id="btcMove" class="stat">—</div></div>
+  <div><div class="small muted">Best candidate</div><div id="leader" class="stat">—</div></div>
+ </div>
+ <div class="row" style="margin-top:12px">
+  <button class="primary" id="start">Start scanner</button><button id="stop" disabled>Stop</button><button id="notify">Enable alerts</button>
+ </div>
+ <p class="small muted" id="updated">Not connected. Keep this page open for live monitoring.</p>
+</div>
+<div class="panel">
+ <h2>Follower comparison</h2>
+ <p class="note">A candidate means its recent move is smaller than its own historical response to BTC. It is not proof that it will catch up.</p>
+ <table><thead><tr><th>Coin</th><th>10s move</th><th>Response vs BTC</th><th>Status</th></tr></thead><tbody id="coins"></tbody></table>
+</div>
+<div class="panel">
+ <h2>Polymarket 15-minute markets</h2>
+ <p class="note">The scanner searches active markets and reads public UP-token buy prices when it can identify a matching 15-minute market. Market discovery may not find every listing.</p>
+ <div id="markets" class="muted small">Not checked yet.</div>
+ <button id="refresh" style="margin-top:10px">Refresh Polymarket markets</button>
+</div>
+<div class="panel">
+ <h2>Scanner settings</h2>
+ <div class="row">
+  <div><label for="threshold">BTC trigger (%)</label><input id="threshold" type="number" value="0.08" min="0.01" step="0.01"></div>
+  <div><label for="window">Lookback (seconds)</label><input id="window" type="number" value="10" min="5" max="60"></div>
+  <div><label for="beta">Minimum response gap (%)</label><input id="beta" type="number" value="35" min="5" max="90"></div>
+ </div>
+ <p class="small muted">Defaults are starting research parameters, not optimized settings. Change them only after collecting data.</p>
+</div>
+<div class="panel">
+ <h2>Activity log</h2><div id="log" class="log">Ready. Press Start scanner.</div>
+</div>
+<div class="panel note">
+ <b>Limitations:</b> Browser-only scanning stops when iOS suspends the tab or the phone locks. This version uses Binance spot as its price source, not Polymarket's settlement oracle. It does not place trades. Public data can be delayed, fragmented, or unavailable. Do not treat alerts as financial advice or as a demonstrated edge.
+</div>
+<p class="small muted">Data references: <a href="https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams" target="_blank">Binance WebSocket docs</a> · <a href="https://docs.polymarket.com/" target="_blank">Polymarket docs</a></p>
+</main>
+<script>
+const symbols=['btcusdt','ethusdt','solusdt','xrpusdt','dogeusdt','bnbusdt'];
+const names={btcusdt:'BTC',ethusdt:'ETH',solusdt:'SOL',xrpusdt:'XRP',dogeusdt:'DOGE',bnbusdt:'BNB'};
+const hist={}, latest={}, state={ws:null, timer:null, running:false, notified:false, lastAlert:0, markets:[]};
+const $=id=>document.getElementById(id);
+function log(s){$('log').innerHTML=`${new Date().toLocaleTimeString()} · ${s}<br>`+$('log').innerHTML}
+function pct(a,b){return (a/b-1)*100}
+function fmt(v){return (v>=0?'+':'')+v.toFixed(3)+'%'}
+function sample(symbol,price){
+ const t=Date.now();latest[symbol]=price;
+ hist[symbol] ||= [];hist[symbol].push({t,p:price});
+ while(hist[symbol].length>180)hist[symbol].shift();
+}
+function past(symbol,ms){
+ const a=hist[symbol];if(!a||a.length<2)return null;
+ const target=Date.now()-ms;let point=null;
+ for(let i=a.length-1;i>=0;i--){if(a[i].t<=target){point=a[i];break}}
+ return point||a[0];
+}
+function move(symbol,ms){const p=past(symbol,ms);return p?pct(latest[symbol],p.p):null}
+function render(){
+ const seconds=Math.max(5,Math.min(60,Number($('window').value)||10))*1000;
+ const btc=move('btcusdt',seconds);
+ $('btcMove').textContent=btc===null?'—':fmt(btc);
+ $('btcMove').className='stat '+(btc>0?'green':btc<0?'red':'');
+ const rows=[];
+ for(const s of symbols.slice(1)){
+  const m=move(s,seconds);
+  let response=null,status='Warming up';
+  if(btc!==null&&m!==null&&Math.abs(btc)>=Number($('threshold').value)){
+   response=Math.abs(m/btc)*100;
+   const gap=100-response;
+   if(Math.sign(m)===Math.sign(btc)&&gap>=Number($('beta').value))status='Possible lag';
+   else if(Math.sign(m)!==Math.sign(btc))status='Diverging';
+   else status='Keeping pace';
+  } else if(m!==null) status='No BTC trigger';
+  rows.push({coin:names[s],m,response,status});
+ }
+ rows.sort((a,b)=>(a.response??-1)-(b.response??-1));
+ $('coins').innerHTML=rows.map(r=>`<tr><td><b>${r.coin}</b></td><td class="${r.m>0?'green':r.m<0?'red':''}">${r.m===null?'—':fmt(r.m)}</td><td>${r.response===null?'—':r.response.toFixed(0)+'%'}</td><td>${r.status}</td></tr>`).join('');
+ const candidate=rows.find(r=>r.status==='Possible lag');
+ $('leader').textContent=candidate?candidate.coin:'—';
+ $('leader').className='stat '+(candidate?'yellow':'');
+ if(candidate && Date.now()-state.lastAlert>30000){
+  state.lastAlert=Date.now();const msg=`Possible ${candidate.coin} lag after BTC ${fmt(btc)}. ${candidate.coin} move: ${fmt(candidate.m)}. Verify manually.`;
+  log(msg);if(state.notified&&Notification.permission==='granted')new Notification('BTC lead-lag candidate',{body:msg});
+ }
+ $('updated').textContent='Last update: '+new Date().toLocaleTimeString()+' · Prices are Binance spot.';
+}
+function start(){
+ if(state.running)return;state.running=true;
+ $('connection').textContent='Connecting';$('connection').className='stat yellow';
+ $('start').disabled=true;$('stop').disabled=false;
+ const streams=symbols.map(s=>s+'@trade').join('/');
+ state.ws=new WebSocket('wss://stream.binance.com:9443/stream?streams='+streams);
+ state.ws.onopen=()=>{ $('connection').textContent='Live';$('connection').className='stat green';log('Binance stream connected.');};
+ state.ws.onmessage=e=>{try{const d=JSON.parse(e.data).data;if(d&&d.s&&d.p){sample(d.s.toLowerCase(),Number(d.p));render();}}catch(err){}};
+ state.ws.onerror=()=>log('WebSocket error. Check connection or try again.');
+ state.ws.onclose=()=>{if(state.running){$('connection').textContent='Disconnected';$('connection').className='stat red';log('Connection closed. Press Start to reconnect.');stop(false);}};
+}
+function stop(close=true){
+ state.running=false;if(close&&state.ws)state.ws.close();state.ws=null;
+ $('connection').textContent='Stopped';$('connection').className='stat yellow';
+ $('start').disabled=false;$('stop').disabled=true;
+}
+async function refreshMarkets(){
+ $('markets').textContent='Searching active Polymarket markets…';
+ try{
+  const r=await fetch('https://gamma-api.polymarket.com/markets?active=true&closed=false&limit=500');
+  if(!r.ok)throw Error('Gamma API returned '+r.status);
+  const data=await r.json();
+  const terms=[['BTC',['bitcoin','btc']],['ETH',['ethereum','eth']],['SOL',['solana','sol']],['XRP',['xrp','ripple']],['DOGE',['dogecoin','doge']],['BNB',['bnb','binance coin']]];
+  const found=[];
+  for(const m of data){
+   const title=(m.question||m.title||'').toLowerCase();
+   const slug=(m.slug||'').toLowerCase();
+   const is15=slug.includes('15m')||slug.includes('15-min')||title.includes('15 minute')||title.includes('15-minute');
+   const isUpDown=/up or down|up\/down|updown/.test(title+' '+slug);
+   if(!is15||!isUpDown)continue;
+   const match=terms.find(([coin,keys])=>keys.some(k=>title.includes(k)||slug.includes(k)));
+   if(!match)continue;
+   let outcomes=m.outcomes,ids=m.clobTokenIds;
+   try{if(typeof outcomes==='string')outcomes=JSON.parse(outcomes);if(typeof ids==='string')ids=JSON.parse(ids)}catch(e){}
+   const upIndex=Array.isArray(outcomes)?outcomes.findIndex(x=>String(x).toLowerCase()==='up'):-1;
+   const token=upIndex>=0&&Array.isArray(ids)?ids[upIndex]:null;
+   found.push({coin:match[0],title:m.question||m.title,slug:m.slug,token});
+  }
+  state.markets=found;
+  if(!found.length){$('markets').innerHTML='No matching 15-minute markets found in this active-market page. Market discovery may require a different query or pagination.';return;}
+  const prices=await Promise.all(found.map(async m=>{
+   if(!m.token)return {...m,price:null};
+   try{const q=await fetch('https://clob.polymarket.com/price?token_id='+encodeURIComponent(m.token)+'&side=BUY');const j=await q.json();return {...m,price:Number(j.price)};}catch(e){return {...m,price:null};}
+  }));
+  $('markets').innerHTML=prices.map(m=>`<div style="padding:8px 0;border-bottom:1px solid var(--line)"><b>${m.coin}</b> · ${m.title}<br><span class="muted">UP buy price: ${m.price?m.price.toFixed(3):'Unavailable'} · <a href="https://polymarket.com/event/${encodeURIComponent(m.slug)}" target="_blank">Open market</a></span></div>`).join('');
+  log('Polymarket market refresh: '+found.length+' matching listings.');
+ }catch(e){$('markets').textContent='Could not load markets: '+e.message+'. Try again.';log('Market lookup failed: '+e.message);}
+}
+$('start').onclick=start;$('stop').onclick=()=>stop();$('refresh').onclick=refreshMarkets;
+$('notify').onclick=async()=>{if(!('Notification'in window)){alert('Browser notifications are not supported here.');return;}const p=await Notification.requestPermission();state.notified=p==='granted';$('notify').textContent=state.notified?'Alerts enabled':'Enable alerts';};
+window.addEventListener('beforeunload',()=>stop());
+refreshMarkets();
+</script>
+</body></html>
